@@ -140,6 +140,28 @@ You can override the query timeout on a per-query basis. The timeout is specifie
 client.query("SELECT * FROM BIGTABLE", query_timeout: 30)
 ```
 
+## Async statements
+
+`query` waits for the statement to finish. For long statements, `submit` starts the statement and returns its handle right away, so the caller doesn't hold a thread or connection while it runs. Check back later, from any process that uses the same credentials, with `statement_result`, which returns `nil` while the statement is still running and the same result as `query` once it's done.
+
+```ruby
+request_id = SecureRandom.uuid # store this with the job so a rerun can resubmit safely
+handle = client.submit("SELECT * FROM BIGTABLE", query_timeout: 7200, request_id:)
+
+# if you're not sure the first submit reached Snowflake
+handle = client.submit("SELECT * FROM BIGTABLE", query_timeout: 7200, request_id:, resubmit: true)
+
+# later, possibly from another process
+result = client.statement_result(handle)                  # nil while running
+result = client.statement_result(handle, streaming: true) # streaming result once done
+
+client.cancel(handle) # stop a statement you no longer need
+```
+
+* Snowflake enforces `query_timeout` server-side, so a submitted statement stops even if the caller never checks back.
+* Results stay available for 24 hours. After that, or if the statement failed, `statement_result` raises `RubySnowflake::BadResponseError`.
+* `request_id` must be a UUID. Snowflake skips a statement it already ran only when the resubmit has the same `request_id` and `resubmit: true`. Reusing the `request_id` alone runs it again.
+
 ## Binding parameters
 
 Say we have `BIGTABLE` with a `data` column of a type `VARIANT`.

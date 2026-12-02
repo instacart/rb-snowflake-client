@@ -179,18 +179,7 @@ module RubySnowflake
         with_instrumentation({ database:, schema:, warehouse:, query_name: }) do
           query_start_time = Time.now.to_i
           connection_pool.with do |connection|
-            request_body = {
-              "warehouse" => warehouse&.upcase,
-              "schema" => schema&.upcase,
-              "database" =>  database&.upcase,
-              "statement" => query,
-              "bindings" => bindings,
-              "role" => role,
-              "timeout" => query_timeout
-            }
-
-            # Add additional parameters if provided
-            request_body["parameters"] = parameters if parameters
+            request_body = statement_request_body(query, warehouse:, database:, schema:, bindings:, role:, query_timeout:, parameters:)
 
             response = request_with_auth_and_headers(
               connection,
@@ -209,6 +198,64 @@ module RubySnowflake
     end
 
     alias fetch query
+
+    # Starts a statement without waiting for it and returns its statement handle.
+    #
+    # Snowflake keeps running the statement and enforces query_timeout server-side, so nothing is
+    # left running if the caller goes away. Check back with #statement_result from any process
+    # that uses the same credentials; results stay available for 24 hours.
+    #
+    # request_id must be a UUID. To resubmit after an unclear failure, pass the same request_id
+    # with resubmit: true; Snowflake then skips the statement if the first submit already ran it.
+    # Snowflake only checks for the earlier request when resubmit is set.
+    def submit(query, warehouse: nil, database: nil, schema: nil, bindings: nil, role: nil, query_name: nil, query_timeout: nil, parameters: nil, request_id: SecureRandom.uuid, resubmit: false)
+      warehouse ||= @default_warehouse
+      database ||= @default_database
+      role ||= @default_role
+      schema ||= @default_schema
+      query_timeout ||= @query_timeout
+
+      request_body = nil
+
+      begin
+        with_instrumentation({ database:, schema:, warehouse:, query_name: }) do
+          response = connection_pool.with do |connection|
+            request_body = statement_request_body(query, warehouse:, database:, schema:, bindings:, role:, query_timeout:, parameters:)
+
+            request_with_auth_and_headers(
+              connection,
+              Net::HTTP::Post,
+              "/api/v2/statements?requestId=#{request_id}&async=true#{"&retry=true" if resubmit}",
+              request_body.to_json
+            )
+          end
+          JSON.parse(response.body, JSON_PARSE_OPTIONS).fetch("statementHandle")
+        end
+      rescue StandardError => e
+        error = SnowflakeQueryExecutionError.new(e.message, request_body)
+        error.set_backtrace(e.backtrace)
+        raise error
+      end
+    end
+
+    # Returns nil while the statement is still running, otherwise its result, the same as #query
+    # returns. Raises BadResponseError if the statement failed or its handle has expired.
+    def statement_result(statement_handle, streaming: false)
+      response = connection_pool.with do |connection|
+        request_with_auth_and_headers(connection, Net::HTTP::Get, "/api/v2/statements/#{statement_handle}")
+      end
+      return nil if response.code == POLLING_RESPONSE_CODE
+
+      build_result(statement_handle, JSON.parse(response.body, JSON_PARSE_OPTIONS), streaming)
+    end
+
+    # Cancels a submitted statement.
+    def cancel(statement_handle)
+      connection_pool.with do |connection|
+        request_with_auth_and_headers(connection, Net::HTTP::Post, "/api/v2/statements/#{statement_handle}/cancel")
+      end
+      true
+    end
 
     def self.env_option(env_var_name, default_value)
       value = ENV[env_var_name]
@@ -355,6 +402,26 @@ module RubySnowflake
           json_body = JSON.parse(result_response.body, JSON_PARSE_OPTIONS)
         end
 
+        build_result(statement_handle, json_body, streaming)
+      end
+
+      def statement_request_body(query, warehouse:, database:, schema:, bindings:, role:, query_timeout:, parameters:)
+        request_body = {
+          "warehouse" => warehouse&.upcase,
+          "schema" => schema&.upcase,
+          "database" =>  database&.upcase,
+          "statement" => query,
+          "bindings" => bindings,
+          "role" => role,
+          "timeout" => query_timeout
+        }
+
+        # Add additional parameters if provided
+        request_body["parameters"] = parameters if parameters
+        request_body
+      end
+
+      def build_result(statement_handle, json_body, streaming)
         num_threads = number_of_threads_to_use(json_body["resultSetMetaData"]["partitionInfo"].size)
         retrieve_proc = ->(index) { retrieve_partition_data(statement_handle, index) }
 
